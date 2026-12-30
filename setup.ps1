@@ -177,14 +177,28 @@ if ($NoBuild) {
 }
 
 if (-not $NoBuild) {
-    $cargo = Get-Command cargo -ErrorAction SilentlyContinue
-    if (-not $cargo) {
-        throw 'cargo не найден в PATH. Поставь Rust 1.95+ или укажи готовую сборку через -NoBuild.'
+    # rustup ставит cargo в %USERPROFILE%\.cargo\bin и добавляет его в PATH
+    # только для новых сессий: в уже открытом PowerShell (и в том, что
+    # запускает этот скрипт) его может не быть. Ищем явно, иначе установка
+    # падала бы с «cargo не найден» там, где Rust стоит.
+    $cargoPath = $null
+    $found = Get-Command cargo -ErrorAction SilentlyContinue
+    if ($found) {
+        $cargoPath = $found.Source
+    } else {
+        $candidate = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'
+        if (Test-Path $candidate) {
+            $cargoPath = $candidate
+            Write-Step "cargo найден в $candidate (нет в PATH)"
+        }
+    }
+    if (-not $cargoPath) {
+        throw 'cargo не найден: ни в PATH, ни в %USERPROFILE%\.cargo\bin. Поставь Rust 1.95+ или укажи готовую сборку через -NoBuild.'
     }
     Write-Step 'cargo build --release…'
     Push-Location $repoRoot
     try {
-        & cargo build --release
+        & $cargoPath build --release
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build завершился с кодом $LASTEXITCODE"
         }
