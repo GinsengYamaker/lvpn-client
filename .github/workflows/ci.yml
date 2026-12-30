@@ -19,6 +19,13 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# Новый пуш в ту же ветку отменяет предыдущий прогон. Без этого каждый
+# коммит оставлял в очереди свою сборку: на бесплатном плане они
+# конкурируют за один раннер и старые висят, пока не доиграют впустую.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
     name: fmt, clippy, test
