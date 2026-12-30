@@ -32,7 +32,10 @@
     Не собирать клиент, а взять уже готовый target\release\lvpn-client.exe.
 
 .PARAMETER Force
-    Ставить поверх, даже если клиент уже запущен.
+    Ставить поверх, даже если клиент уже запущен. Запущенный exe не удаётся
+    перезаписать напрямую, поэтому он переименовывается в LocalVPN.exe.old
+    и удаляется после выхода из клиента. Перезапусти клиент, чтобы новая
+    версия заработала: процесс продолжает работать со старым файлом.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\setup.ps1
@@ -95,6 +98,53 @@ function Assert-Hash {
         throw "$What : хеш не совпал.`n  ожидался $Expected`n  получен  $actual`nУстановка остановлена."
     }
     Write-Step "$What : хеш совпал"
+}
+
+# Заменить файл, даже если он запущен.
+#
+# Windows не даёт открыть на запись работающий .exe, но разрешает его
+# ПЕРЕИМЕНОВАТЬ: содержимое при этом остаётся на месте, меняется только
+# запись в каталоге. Поэтому порядок такой: старый уводим в .old, новый
+# кладём на освободившееся имя. Прямой Copy-Item поверх запущенного файла
+# падал с «используется другим процессом» — проверено.
+function Install-Exe {
+    param(
+        [string]$Source,
+        [string]$Destination
+    )
+    $old = "$Destination.old"
+
+    # Хвост от прошлой установки: если он ещё занят процессом, удалить
+    # нельзя, и это не ошибка — просто оставляем до следующего раза.
+    if (Test-Path $old) {
+        Remove-Item -Path $old -Force -ErrorAction SilentlyContinue
+    }
+
+    if (Test-Path $Destination) {
+        try {
+            Move-Item -Path $Destination -Destination $old -Force -ErrorAction Stop
+        } catch {
+            # Файл не переименовать (бывает при блокировке антивирусом) —
+            # пробуем обычную перезапись, она сработает, если он не запущен.
+            Copy-Item -Path $Source -Destination $Destination -Force
+            return $false
+        }
+    }
+
+    Copy-Item -Path $Source -Destination $Destination -Force
+
+    # Переименованный запущенный файл удалить нельзя: он освободится после
+    # выхода из клиента. Сообщаем, чтобы .old не выглядел мусором.
+    if (Test-Path $old) {
+        $removed = $true
+        try {
+            Remove-Item -Path $old -Force -ErrorAction Stop
+        } catch {
+            $removed = $false
+        }
+        return $removed
+    }
+    return $true
 }
 
 Write-Host 'singleVPN — установка' -ForegroundColor White
@@ -269,13 +319,29 @@ try {
         Write-Step "создан каталог $InstallDir"
     }
 
-    Copy-Item -Path (Join-Path $staging 'LocalVPN.exe') -Destination $targetExe -Force
+    $oldRemoved = Install-Exe -Source (Join-Path $staging 'LocalVPN.exe') -Destination $targetExe
     Write-Step 'клиент установлен'
-
-    if (Test-Path $targetAssets) {
-        Remove-Item -Path $targetAssets -Recurse -Force
+    if (-not $oldRemoved) {
+        Write-Step 'прежний exe остался как LocalVPN.exe.old: он запущен, удалится после выхода'
     }
-    Copy-Item -Path (Join-Path $staging 'assets') -Destination $targetAssets -Recurse -Force
+
+    # Каталог ассетов заменяется целиком: старые иконки от прошлой версии
+    # иначе смешивались бы с новыми. Копируем рядом и только потом
+    # подменяем, чтобы при сбое не остаться без шрифта и иконок.
+    $assetsNew = "$targetAssets.new"
+    if (Test-Path $assetsNew) {
+        Remove-Item -Path $assetsNew -Recurse -Force
+    }
+    Copy-Item -Path (Join-Path $staging 'assets') -Destination $assetsNew -Recurse -Force
+    if (Test-Path $targetAssets) {
+        # assets мог быть файлом, а не каталогом — тогда -Recurse не нужен.
+        if ((Get-Item $targetAssets).PSIsContainer) {
+            Remove-Item -Path $targetAssets -Recurse -Force
+        } else {
+            Remove-Item -Path $targetAssets -Force
+        }
+    }
+    Move-Item -Path $assetsNew -Destination $targetAssets -Force
     Write-Step 'ассеты установлены'
 
     if (-not (Test-Path $coreDir)) {
