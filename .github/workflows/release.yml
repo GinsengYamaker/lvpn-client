@@ -59,6 +59,10 @@ jobs:
           # только zip, должен видеть условия распространения.
           Copy-Item README.md, LICENSE "$pkg\"
           Copy-Item assets\fonts\LICENSE-APACHE.txt "$pkg\LICENSE-ROBOTO-APACHE.txt"
+          # Без setup.ps1 человек получит exe без ядра и не поймёт, что
+          # делать: клиент ядро не скачивает. Скрипт внутри архива
+          # ожидает рядом исходники, поэтому в README описан и ручной путь.
+          Copy-Item setup.ps1 "$pkg\"
           Compress-Archive -Path $pkg -DestinationPath "$pkg.zip" -Force
           Write-Host "Содержимое пакета:"
           Get-ChildItem $pkg -Recurse -File |
