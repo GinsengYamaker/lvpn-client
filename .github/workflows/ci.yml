@@ -50,11 +50,11 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
 
+      # Clippy с --all-targets собирает и библиотеку, и тесты, поэтому
+      # отдельный `cargo build` после него компилировал бы всё заново:
+      # у clippy свои артефакты. Сборка проверяется здесь же.
       - name: Clippy
         run: cargo clippy --release --all-targets -- -D warnings
-
-      - name: Build
-        run: cargo build --release
 
       - name: Test
         # --release: тесты гоняют тот же профиль, что и релизная сборка,

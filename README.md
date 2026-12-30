@@ -1,5 +1,7 @@
 # lvpn-client
 
+[![CI](https://github.com/GinsengYamaker/lvpn-client/actions/workflows/ci.yml/badge.svg)](https://github.com/GinsengYamaker/lvpn-client/actions/workflows/ci.yml)
+
 Нативное приложение **singleVPN** — клиент для локального VPN на Windows: список
 серверов, пинг, запуск и остановка ядра Xray, режимы SOCKS и TUN, иконка в трее и
 автозапуск. Написан на Rust с интерфейсом на `eframe`/`egui` и темой
