@@ -1,0 +1,76 @@
+# Сборка и проверки на каждый push и pull request.
+#
+# Почему windows-latest, а не ubuntu: клиент целиком на Win32 API
+# (IP Helper, DPAPI, Toolhelp, Wintun). На Linux он не соберётся вообще,
+# поэтому проверка на нём ничего бы не сказала.
+#
+# Интеграционные тесты, которым нужно установленное ядро, помечены
+# #[ignore] и здесь не запускаются: на раннере нет lvpn-core.exe.
+# Запуск вручную описан в README.
+
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: fmt, clippy, test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          # Минимум задан в Cargo.toml (rust-version = "1.95"): собираем
+          # стабильным, а не закреплённой версией — клиент не должен
+          # зависеть от конкретного дня релиза тулчейна.
+          components: rustfmt, clippy
+
+      # Кеш target/: без него каждая сборка тянет все крейты заново,
+      # а eframe с зависимостями собирается несколько минут.
+      - name: Cache cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --release --all-targets -- -D warnings
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Test
+        # --release: тесты гоняют тот же профиль, что и релизная сборка,
+        # иначе оптимизации остаются непроверенными.
+        run: cargo test --release
+
+      - name: Verify ignored tests are documented
+        # Защита от тихого разрастания: если кто-то добавит #[ignore]
+        # без объяснения, шаг это покажет. Причина должна быть видна
+        # в отчёте, иначе тест забывают вернуть в общий прогон.
+        shell: pwsh
+        run: |
+          $ignored = Select-String -Path src\*.rs -Pattern '#\[ignore' -Context 0,0
+          if ($ignored) {
+            Write-Host "Тесты, исключённые из прогона:"
+            $ignored | ForEach-Object { Write-Host "  $($_.Filename):$($_.LineNumber)" }
+          } else {
+            Write-Host "Игнорируемых тестов нет"
+          }

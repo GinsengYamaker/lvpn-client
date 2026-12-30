@@ -1,0 +1,103 @@
+# Релиз по тегу: собирает клиент и прикладывает готовый архив.
+#
+# Зачем: клиент требует Rust для сборки, и без готового бинарника
+# человеку с Windows приходится ставить тулчейн ради одного .exe.
+# Здесь архив собирается на раннере и прикрепляется к релизу.
+#
+# Тег запускает workflow: git tag v0.1.0 && git push origin v0.1.0
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Тег, к которому прикрепить сборку (например v0.1.0)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Сборка и публикация
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-release-
+
+      - name: Build
+        run: cargo build --release --locked
+
+      # Ядро Xray в релиз НЕ входит: у него своя лицензия (MPL-2.0), и
+      # распространять его отсюда нельзя. Клиент берёт его из отдельной
+      # папки, setup.ps1 скачивает с официального релиза и сверяет хеш.
+      - name: Prepare package
+        shell: pwsh
+        run: |
+          $pkg = "singleVPN-${{ github.ref_name }}-windows-x64"
+          New-Item -ItemType Directory -Path $pkg -Force | Out-Null
+          Copy-Item target\release\lvpn-client.exe "$pkg\LocalVPN.exe"
+          Copy-Item assets -Destination "$pkg\assets" -Recurse
+          # README и лицензии кладём внутрь архива: человек, скачавший
+          # только zip, должен видеть условия распространения.
+          Copy-Item README.md, LICENSE "$pkg\"
+          Copy-Item assets\fonts\LICENSE-APACHE.txt "$pkg\LICENSE-ROBOTO-APACHE.txt"
+          Compress-Archive -Path $pkg -DestinationPath "$pkg.zip" -Force
+          Write-Host "Содержимое пакета:"
+          Get-ChildItem $pkg -Recurse -File |
+            ForEach-Object { Write-Host "  $($_.FullName.Substring((Resolve-Path $pkg).Path.Length + 1))" }
+
+      - name: Checksums
+        shell: pwsh
+        run: |
+          $pkg = "singleVPN-${{ github.ref_name }}-windows-x64"
+          $hash = (Get-FileHash "$pkg.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $pkg.zip" | Out-File -FilePath "$pkg.zip.sha256" -Encoding ascii
+          Write-Host "SHA-256: $hash"
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v3
+        with:
+          # Тег из workflow_dispatch, если запуск ручной.
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: singleVPN ${{ github.event.inputs.tag || github.ref_name }}
+          draft: false
+          generate_release_notes: true
+          body: |
+            ## Установка
+
+            1. Скачайте `singleVPN-${{ github.event.inputs.tag || github.ref_name }}-windows-x64.zip` и распакуйте.
+            2. Запустите `setup.ps1` из репозитория либо положите ядро вручную:
+               скачайте [Xray-windows-64.zip](https://github.com/XTLS/Xray-core/releases/tag/v26.12.22),
+               переименуйте `xray.exe` в `lvpn-core.exe` и положите вместе с
+               `geoip.dat`, `geosite.dat`, `wintun.dll` в
+               `.cache\extracted\xray-26.12.22\` рядом с `LocalVPN.exe`.
+            3. Вставьте ссылку подписки через кнопку «+ подписка».
+
+            Режим «весь трафик» (TUN) требует прав администратора.
+
+            ## Что внутри
+
+            В архив входит только клиент: `LocalVPN.exe`, `assets/`, лицензии.
+            Ядро Xray не входит — у него отдельная лицензия MPL-2.0, и клиент
+            проверяет его SHA-256 перед запуском.
+          files: |
+            singleVPN-${{ github.event.inputs.tag || github.ref_name }}-windows-x64.zip
+            singleVPN-${{ github.event.inputs.tag || github.ref_name }}-windows-x64.zip.sha256

@@ -649,28 +649,54 @@ pub fn default_project_root() -> PathBuf {
 mod tests {
     use super::*;
 
+    /// Корень для интеграционных тестов.
+    ///
+    /// `default_project_root()` берёт папку текущего процесса, а у тестов
+    /// это `target\release\build\<hash>\out` — ядро там не лежит. Кроме
+    /// того, разрешено переопределить переменной `LVPN_TEST_ROOT`, чтобы
+    /// прогнать тесты против установленного клиента.
+    fn test_root() -> PathBuf {
+        if let Ok(root) = std::env::var("LVPN_TEST_ROOT") {
+            if !root.trim().is_empty() {
+                return PathBuf::from(root.trim());
+            }
+        }
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    }
+
     #[test]
     fn hash_of_missing_file_is_an_error() {
         let err = verify_executable(Path::new("C:/no/such/lvpn-core.exe")).unwrap_err();
         assert!(matches!(err, EngineError::NotFound(_)));
     }
 
+    /// Требует установленного ядра. Помечен `ignore`, а не проверкой
+    /// `if exists`: иначе тест молча проходил бы на машине без ядра и
+    /// создавал видимость проверки. Запуск: `cargo test -- --ignored`.
     #[test]
+    #[ignore = "нужно ядро lvpn-core.exe в .cache/extracted/xray-26.12.22"]
     fn real_engine_matches_pinned_hash() {
         // Проверка на живой системе: без совпадения хеша клиент не должен
         // запускать ядро вовсе.
-        let paths = EnginePaths::resolve(&default_project_root());
-        if paths.executable.exists() {
-            verify_executable(&paths.executable).expect("хеш ядра должен совпадать");
-        }
+        let paths = EnginePaths::resolve(&test_root());
+        assert!(
+            paths.executable.exists(),
+            "ядро не найдено: {}. Укажи корень через LVPN_TEST_ROOT",
+            paths.executable.display()
+        );
+        verify_executable(&paths.executable).expect("хеш ядра должен совпадать");
     }
 
+    /// Требует установленного ядра: спавнит процесс и ждёт его ответа.
     #[test]
+    #[ignore = "нужно ядро lvpn-core.exe в .cache/extracted/xray-26.12.22"]
     fn conflicting_config_is_rejected_by_engine() {
-        let paths = EnginePaths::resolve(&default_project_root());
-        if !paths.executable.exists() {
-            return;
-        }
+        let paths = EnginePaths::resolve(&test_root());
+        assert!(
+            paths.executable.exists(),
+            "ядро не найдено: {}. Укажи корень через LVPN_TEST_ROOT",
+            paths.executable.display()
+        );
         let bad = std::env::temp_dir().join("lvpn_bad_config.json");
         std::fs::write(&bad, br#"{"inbounds":[{"protocol":"nope"}]}"#).unwrap();
         let result = check_config(&paths.executable, &bad);

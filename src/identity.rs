@@ -209,21 +209,21 @@ mod tests {
         assert_ne!(identity(&a, &key).unwrap(), identity(&b, &key).unwrap());
     }
 
+    /// Требует живого профиля: ключ, подписку и сохранённые идентификаторы.
+    /// Помечен `ignore`: без данных он молча проходил бы, ничего не проверяя.
     #[test]
+    #[ignore = "нужны identity-key.bin и сохранённая подписка в профиле"]
     fn real_key_matches_stored_identities() {
         // Живая проверка: если ключ и подписка на месте, вычисленный
         // идентификатор должен совпасть с сохранённым в
         // subscription-identities.json.
         let Some(key) = identity_key() else {
-            return;
+            panic!("ключ идентификаторов не найден в профиле");
         };
-        let Ok(raw) = crate::servers::load_raw() else {
-            return;
-        };
+        let raw = crate::servers::load_raw().expect("каталог серверов не прочитан");
         let ids_path = crate::servers::data_dir().join("subscription-identities.json");
-        let Ok(stored): Result<Vec<String>, _> = crate::secret::load_json(&ids_path) else {
-            return;
-        };
+        let stored: Vec<String> =
+            crate::secret::load_json(&ids_path).expect("сохранённые идентификаторы не прочитаны");
         let computed: Vec<String> = raw.iter().filter_map(|s| identity(s, &key)).collect();
         let matched = computed.iter().filter(|id| stored.contains(id)).count();
         assert!(
