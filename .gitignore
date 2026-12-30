@@ -1,0 +1,41 @@
+# Сборка Rust
+/target
+**/*.rs.bk
+
+# Логи и рабочие данные клиента: содержат адреса серверов и диагностику
+*.log
+*.sqlite
+*.sqlite3
+*.db
+*.bin
+*.lnk
+
+# Бэкапы установленного exe перед обновлением: локальные, не для репозитория
+.backup-install-*/
+
+# Python-окружение (служебные скрипты разработки)
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Среда и мусор ОС
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Локальные секреты: ссылки подписки, ключи, дампы конфигурации
+*.secret.json
+*.local.json
+subscription*.txt
+subscription*.json
+subscription*.b64
+
+# Локальные заметки о разработке: не часть публичного репозитория
+SESSION_NOTES.md
+NEW_CHAT_PROMPT.md
+REPORTS/
