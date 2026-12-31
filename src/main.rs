@@ -10,6 +10,7 @@ mod connection;
 mod emoji;
 mod engine;
 mod identity;
+mod instance;
 mod ping;
 mod secret;
 mod servers;
@@ -1846,6 +1847,15 @@ fn apply_autostart(enabled: bool) -> Result<String, String> {
 }
 
 fn main() -> eframe::Result<()> {
+    // Один экземпляр на пользователя. Второй запуск не открывает второе окно
+    // и второй значок в трее: он будит уже работающее приложение и выходит.
+    // Без этой проверки два клиента делили порт и путь к ядру, и закрытие
+    // второго гасило ядро первого вместе с интернетом.
+    let _guard = match instance::acquire() {
+        instance::Guard::First(guard) => guard,
+        instance::Guard::AlreadyRunning => return Ok(()),
+    };
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             // Окно на всю высоту рабочего стола: список серверов длинный,
