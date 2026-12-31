@@ -319,6 +319,9 @@ try {
     if (-not (Test-Path (Join-Path $staging 'assets\emoji'))) {
         $problems += 'нет иконок стран assets\emoji'
     }
+    if (-not (Test-Path (Join-Path $staging 'assets\singleVPN.ico'))) {
+        $problems += 'нет иконки assets\singleVPN.ico'
+    }
     if ($problems.Count -gt 0) {
         throw ("Подготовка неполная:`n  " + ($problems -join "`n  "))
     }
@@ -383,6 +386,9 @@ if (-not (Test-Path (Join-Path $targetAssets 'Roboto-Regular.ttf'))) {
 if (-not (Test-Path (Join-Path $targetAssets 'emoji'))) {
     $problems += 'нет иконок стран assets\emoji'
 }
+if (-not (Test-Path (Join-Path $targetAssets 'singleVPN.ico'))) {
+    $problems += 'нет иконки assets\singleVPN.ico'
+}
 
 if ($problems.Count -gt 0) {
     throw ("Установка неполная:`n  " + ($problems -join "`n  "))
@@ -391,6 +397,31 @@ if ($problems.Count -gt 0) {
 Write-Step 'всё на месте'
 if ((Get-Sha256 $coreExe) -eq $CoreSha256) {
     Write-Step 'ядро совпадает с закреплённым хешем'
+}
+
+# --- 6. Ярлык на рабочем столе -------------------------------------------
+
+# Ярлык нужен с иконкой: если IconLocation указывает на несуществующий файл,
+# Windows рисует белый лист, и ярлык выглядит битым. Раньше .ico не было в
+# assets вовсе, и ярлык с такой ссылкой показывался пустой страницей.
+$desktop = [Environment]::GetFolderPath('Desktop')
+$iconPath = Join-Path $targetAssets 'singleVPN.ico'
+if ($desktop -and (Test-Path -LiteralPath $iconPath)) {
+    $linkPath = Join-Path $desktop 'singleVPN.lnk'
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $shortcut = $shell.CreateShortcut($linkPath)
+        $shortcut.TargetPath = $targetExe
+        $shortcut.WorkingDirectory = $InstallDir
+        $shortcut.IconLocation = "$iconPath,0"
+        $shortcut.Description = 'singleVPN'
+        $shortcut.Save()
+        Write-Step "ярлык на рабочем столе: $linkPath"
+    } catch {
+        # Ярлык — удобство, а не часть установки: его отсутствие не должно
+        # валить уже выполненную установку.
+        Write-Step "ярлык не создан: $($_.Exception.Message)"
+    }
 }
 
 Write-Host ''

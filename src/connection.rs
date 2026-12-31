@@ -92,7 +92,12 @@ enum Event {
 /// Рабочий поток держит запущенное ядро и получает команды.
 pub struct Controller {
     pub state: Connection,
-    commands: Sender<Command>,
+    /// Канал команд. `Option` — чтобы в `Drop` его можно было закрыть ДО
+    /// ожидания потока: без явного закрытия рабочий поток навсегда остаётся
+    /// в `recv()`, и `join()` висит вечно. Поля структуры уничтожаются уже
+    /// после `drop()`, поэтому надеяться на автоматическое закрытие канала
+    /// нельзя — процесс висел после закрытия окна.
+    commands: Option<Sender<Command>>,
     /// Флаг отмены: рабочий поток проверяет его между шагами.
     cancel: Arc<std::sync::atomic::AtomicBool>,
     /// Handle рабочего потока: ждём его при выходе, чтобы очистка успела.
@@ -101,12 +106,33 @@ pub struct Controller {
 
 impl Drop for Controller {
     fn drop(&mut self) {
-        // Закрываем канал: worker выйдет из `recv` и выполнит финальную
-        // очистку ядра. Без ожидания процесс мог завершить поток раньше,
-        // чем тот успевал погасить Xray.
+        // Порядок важен: сначала закрываем канал, и только потом ждём поток.
+        //
+        // `Sender` живёт в этой же структуре, и его собственный `Drop` идёт
+        // ПОСЛЕ нашего — значит в момент `join()` канал был бы ещё открыт,
+        // `recv()` не вернулся бы никогда, и приложение зависало при выходе.
+        // Закрытие канала здесь будит рабочий поток, он выходит из цикла и
+        // гасит ядро; `join` завершается за время очистки, а не за вечность.
+        self.commands = None;
+        // Отмена на случай, если поток сейчас не в `recv`, а в долгой
+        // операции: подключение проверяет флаг между шагами.
+        self.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+
         let handle = self.worker.lock().ok().and_then(|mut slot| slot.take());
         if let Some(handle) = handle {
-            let _ = handle.join();
+            // Ожидание с пределом: рабочий поток может зависнуть в очистке
+            // (например, на `Remove-NetAdapter`). Закрытие окна не должно
+            // ждать его вечно — иначе приложение висит без окна.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+            while std::time::Instant::now() < deadline {
+                if handle.is_finished() {
+                    let _ = handle.join();
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            // Поток не уложился: не ждём его. Ядро он гасит сам, а процесс
+            // завершится вместе с основным потоком.
         }
     }
 }
@@ -133,9 +159,21 @@ impl Controller {
 
         Controller {
             state,
-            commands: tx,
+            commands: Some(tx),
             cancel,
             worker: Mutex::new(Some(handle)),
+        }
+    }
+
+    /// Отправить команду рабочему потоку.
+    ///
+    /// `Err` возвращается, если поток уже завершился. Отдельный метод нужен
+    /// из-за `Option`: в `Drop` канал закрывается намеренно, и обращения к
+    /// нему после этого должны давать ошибку, а не панику.
+    fn send(&self, command: Command) -> Result<(), ()> {
+        match &self.commands {
+            Some(tx) => tx.send(command).map_err(|_| ()),
+            None => Err(()),
         }
     }
 
@@ -157,7 +195,7 @@ impl Controller {
             s.error = None;
             s.cancelling = false;
         });
-        let _ = self.commands.send(Command::Connect(
+        let _ = self.send(Command::Connect(
             Box::new(server),
             index,
             options,
@@ -197,21 +235,31 @@ impl Controller {
 
     /// Аварийная остановка ядра: вызывается при выходе, когда обычный
     /// `disconnect` не успел. Ищет процесс по порту и гасит только своё.
+    ///
+    /// Сама работа НЕ выполняется здесь. Раньше `force_stop` шёл с потока
+    /// интерфейса: `listener_state`, ожидание закрытия порта до 10 секунд и
+    /// `powershell Remove-NetAdapter` выполнялись прямо в обработке трея.
+    /// Если что-то из этого зависало, окно и значок в трее умирали навсегда:
+    /// процесс жив, CPU ноль, меню не открывается. Теперь работу выполняет
+    /// рабочий поток, а интерфейс только отдаёт команду.
     pub fn force_stop(&self) {
-        let paths = EnginePaths::resolve(&engine::default_project_root());
-        let port = socks_port();
-        let _ = self.commands.send(Command::ForceStop);
-        // Параллельно гасим напрямую: поток мог уже завершиться.
-        if let ListenerState::Ours = engine::listener_state(port, &paths.executable) {
-            let _ = stop_ours(&paths, port);
-        }
-        // Снимаем остатки только если нет ни одного живого ядра: иначе это
-        // адаптер работающего экземпляра, и его трогать нельзя.
-        engine::cleanup_orphan_tun(Some(port), &paths.executable);
         self.state.update(|s| {
             s.running = false;
             s.phase = Phase::Idle;
         });
+        // Команда уходит в рабочий поток. Если канал уже закрыт (поток
+        // завершился), гасим ядро отдельным потоком: интерфейс не должен
+        // ждать очистку даже в этом случае.
+        if self.send(Command::ForceStop).is_err() {
+            std::thread::spawn(|| {
+                let paths = EnginePaths::resolve(&engine::default_project_root());
+                let port = socks_port();
+                if let ListenerState::Ours = engine::listener_state(port, &paths.executable) {
+                    let _ = stop_ours(&paths, port);
+                }
+                engine::cleanup_orphan_tun(Some(port), &paths.executable);
+            });
+        }
     }
 
     pub fn disconnect(&self) {
@@ -222,7 +270,7 @@ impl Controller {
             s.phase = Phase::Stopping;
             s.message = "останавливаю…".to_string();
         });
-        let _ = self.commands.send(Command::Disconnect);
+        let _ = self.send(Command::Disconnect);
     }
 }
 
@@ -534,14 +582,12 @@ fn stop_ours(paths: &EnginePaths, port: u16) -> Result<(), String> {
     Err("прежнее ядро не освободило порт".to_string())
 }
 
-/// PID процесса, слушающего наш порт, по точному совпадению endpoint.
+/// PID процесса, слушающего наш порт.
+///
+/// Источник — нативная таблица TCP, без `netstat`: эта функция вызывается
+/// при остановке нажатием в трее, то есть на потоке интерфейса.
 fn port_owner(port: u16) -> Option<u32> {
-    let output = crate::sysinfo::hidden_command("netstat")
-        .args(["-ano"])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    engine::listener_pid(&text, port)
+    engine::listener_pid(port)
 }
 
 /// Дождаться, пока туннель реально начнёт нести трафик.

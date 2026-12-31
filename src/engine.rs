@@ -232,36 +232,15 @@ pub fn port_is_listening(port: u16) -> bool {
     .is_ok()
 }
 
-/// PID процесса, слушающего `127.0.0.1:port`, по выводу `netstat -ano`.
+/// PID процесса, слушающего `127.0.0.1:port`.
 ///
-/// Сравнение точное: адрес и порт разбираются как endpoint, а не ищутся
-/// подстрокой. Иначе поиск порта `1876` совпал бы с `127.0.0.1:18765`.
-pub fn listener_pid(text: &str, port: u16) -> Option<u32> {
-    for line in text.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 5 {
-            continue;
-        }
-        if !fields[0].eq_ignore_ascii_case("TCP") {
-            continue;
-        }
-        if !fields[3].eq_ignore_ascii_case("LISTENING") {
-            continue;
-        }
-        let Some((ip, raw_port)) = fields[1].rsplit_once(':') else {
-            continue;
-        };
-        let Ok(found_port) = raw_port.parse::<u16>() else {
-            continue;
-        };
-        if found_port != port || ip != "127.0.0.1" {
-            continue;
-        }
-        if let Ok(pid) = fields[4].parse::<u32>() {
-            return Some(pid);
-        }
-    }
-    None
+/// Источник — `GetExtendedTcpTable` в собственном процессе. Раньше здесь
+/// разбирался вывод `netstat -ano`: дочерний процесс на десятки миллисекунд
+/// в горячем пути, который к тому же мог подвиснуть и заблокировать
+/// вызвавший его поток. Сравнение остаётся точным по endpoint: `1876` не
+/// должен совпадать с `127.0.0.1:18765`.
+pub fn listener_pid(port: u16) -> Option<u32> {
+    crate::sysinfo::listener_pid(port)
 }
 
 /// Запущенное ядро под нашим управлением.
@@ -383,8 +362,11 @@ pub fn cleanup_tun_except(our_port: Option<u16>, our_adapters: &[String]) {
 
         // 2. Сам адаптер: Xray обычно удаляет его сам, но при жёстком
         //    завершении он остаётся висеть. Своего API в Win32 для этого нет.
-        let _ = crate::sysinfo::hidden_command("powershell.exe")
-            .args([
+        //    Предел времени обязателен: `Command::output()` ждал бы вечно и
+        //    подвесил поток, с которого вызван (часто это интерфейс).
+        let _ = crate::sysinfo::run_with_timeout(
+            "powershell.exe",
+            &[
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
@@ -392,9 +374,9 @@ pub fn cleanup_tun_except(our_port: Option<u16>, our_adapters: &[String]) {
                     "Remove-NetAdapter -Name '{name}' -Confirm:$false \
                      -ErrorAction SilentlyContinue"
                 ),
-            ])
-            .stdin(Stdio::null())
-            .output();
+            ],
+            Duration::from_secs(20),
+        );
     }
 }
 
@@ -551,7 +533,7 @@ pub fn start_with_cancel(
         if port_is_listening(port) {
             // Порт слушает кто-то. Проверяем, что это именно наш child:
             // иначе готовность доказывал бы посторонний процесс.
-            match listener_pid_by_netstat(port) {
+            match listener_pid_by_native(port) {
                 Some(owner) if owner == pid => {}
                 // Чужой владелец порта: ядро не поднялось как надо.
                 Some(owner) => {
@@ -560,7 +542,7 @@ pub fn start_with_cancel(
                         "порт {port} слушает PID {owner}, а не наш {pid}"
                     )));
                 }
-                // netstat не дал ответа: не гасим рабочий процесс зря.
+                // Таблица не дала ответа: не гасим рабочий процесс зря.
                 None => {}
             }
             on_progress(&format!("порт {port} слушает"));
@@ -586,14 +568,13 @@ pub fn start_with_cancel(
     )))
 }
 
-/// PID процесса, слушающего loopback-порт, через `netstat`.
-fn listener_pid_by_netstat(port: u16) -> Option<u32> {
-    let output = crate::sysinfo::hidden_command("netstat")
-        .args(["-ano"])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    listener_pid(&text, port)
+/// PID процесса, слушающего loopback-порт.
+///
+/// Обёртка оставлена, чтобы проверки и запуск звали одно и то же место:
+/// раньше их было два, и они расходились (одно место брало `netstat`,
+/// другое тоже, но с другим разбором).
+fn listener_pid_by_native(port: u16) -> Option<u32> {
+    listener_pid(port)
 }
 
 /// Кто сейчас держит наш порт — наше ядро, чужой процесс или никто.
@@ -608,14 +589,7 @@ pub fn listener_state(port: u16, executable: &Path) -> ListenerState {
     if !port_is_listening(port) {
         return ListenerState::None;
     }
-    let output = crate::sysinfo::hidden_command("netstat")
-        .args(["-ano"])
-        .output();
-    let Ok(output) = output else {
-        return ListenerState::Foreign;
-    };
-    let text = String::from_utf8_lossy(&output.stdout);
-    let Some(pid) = listener_pid(&text, port) else {
+    let Some(pid) = listener_pid(port) else {
         return ListenerState::Foreign;
     };
     match process_executable(pid) {
@@ -725,14 +699,25 @@ mod tests {
     }
 
     #[test]
-    fn listener_pid_matches_full_endpoint_only() {
-        // Строка с портом 18765 не должна совпадать с поиском 1876/8765.
-        let text = "  TCP    127.0.0.1:18765      0.0.0.0:0      LISTENING       4242\r\n";
-        assert_eq!(listener_pid(text, 18765), Some(4242));
-        assert_eq!(listener_pid(text, 1876), None);
-        assert_eq!(listener_pid(text, 8765), None);
-        // Listener на другом адресе — не наш loopback-порт.
-        let foreign = "  TCP    0.0.0.0:18765          0.0.0.0:0      LISTENING       77\r\n";
-        assert_eq!(listener_pid(foreign, 18765), None);
+    fn listener_pid_is_exact_per_port() {
+        // Живая проверка нативной таблицы: порт, который точно слушает кто-то
+        // в этой системе, должен находиться, а соседние по номеру — нет.
+        // Раньше тест разбирал текст `netstat`; источник сменился на
+        // `GetExtendedTcpTable`, и проверять надо то, что реально работает.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("порт не занят");
+        let port = listener.local_addr().expect("адрес").port();
+        let pid = listener_pid(port);
+        assert_eq!(
+            pid,
+            Some(std::process::id()),
+            "владелец порта {port} не найден нативной таблицей"
+        );
+        // Соседний номер не должен совпасть: сравнение идёт по endpoint,
+        // а не по подстроке.
+        if port > 1 {
+            assert_ne!(listener_pid(port - 1), Some(std::process::id()));
+        }
+        drop(listener);
+        assert_eq!(listener_pid(port), None, "порт освобождён, владельца нет");
     }
 }

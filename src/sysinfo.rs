@@ -575,6 +575,136 @@ pub fn processes_named(name: &str) -> Vec<u32> {
     found
 }
 
+/// PID процесса, слушающего `127.0.0.1:port`, без запуска `netstat`.
+///
+/// Раньше владелец порта определялся разбором вывода `netstat -ano`: это
+/// дочерний процесс на несколько десятков миллисекунд, а вызывался он в том
+/// числе из обработки трея, то есть на потоке интерфейса. При подвисании
+/// `netstat` окно переставало отвечать навсегда — значок в трее оставался
+/// мёртвым, меню не открывалось. `GetExtendedTcpTable` отдаёт ту же таблицу
+/// одним вызовом в своём процессе.
+///
+/// `WSAStartup` не нужен: `GetExtendedTcpTable` из IP Helper работает без
+/// инициализации WinSock, в отличие от `GetTcpTable` из wininet-семейства.
+pub fn listener_pid(port: u16) -> Option<u32> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+        TCP_TABLE_OWNER_PID_LISTENER,
+    };
+
+    let mut size: u32 = 0;
+    unsafe {
+        // Первый вызов с пустым буфером: API отвечает ERROR_INSUFFICIENT_BUFFER
+        // и сообщает нужный размер. Это штатный путь, а не ошибка.
+        let _ = GetExtendedTcpTable(
+            None,
+            &mut size,
+            false,
+            AF_INET.0 as u32,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        );
+    }
+    if size == 0 {
+        return None;
+    }
+
+    // Буфер выравнивается под MIB_TCPTABLE_OWNER_PID: API пишет структуру
+    // с выравниванием u32, и Vec<u8> длиной не кратной 4 читался бы как
+    // смещённая память.
+    let mut buffer: Vec<u32> = vec![0; (size as usize).div_ceil(4)];
+    let bytes = buffer.len() * 4;
+    let mut written = bytes as u32;
+    let result = unsafe {
+        GetExtendedTcpTable(
+            Some(buffer.as_mut_ptr() as *mut core::ffi::c_void),
+            &mut written,
+            false,
+            AF_INET.0 as u32,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        )
+    };
+    if result != ERROR_SUCCESS.0 {
+        return None;
+    }
+
+    // Таблица: dwNumEntries, затем массив строк переменной длины. Читаем
+    // через as_ptr, а не индексацией [1]: у структуры объявлен массив из
+    // одного элемента, и обращение по индексу вышло бы за границы.
+    unsafe {
+        let table = buffer.as_ptr() as *const MIB_TCPTABLE_OWNER_PID;
+        let count = (*table).dwNumEntries as usize;
+        let rows: *const MIB_TCPROW_OWNER_PID =
+            std::ptr::addr_of!((*table).table) as *const MIB_TCPROW_OWNER_PID;
+        for index in 0..count {
+            let row = &*rows.add(index);
+            if local_port(row.dwLocalPort) != port {
+                continue;
+            }
+            if local_addr(row.dwLocalAddr) != Ipv4Addr::LOCALHOST {
+                continue;
+            }
+            return Some(row.dwOwningPid);
+        }
+    }
+    None
+}
+
+/// Порт из поля `dwLocalPort`: младшие 16 бит хранятся в сетевом порядке.
+fn local_port(value: u32) -> u16 {
+    u16::from_be((value & 0xFFFF) as u16)
+}
+
+/// Адрес из поля `dwLocalAddr`: четыре байта в сетевом порядке.
+fn local_addr(value: u32) -> Ipv4Addr {
+    Ipv4Addr::from(value.to_le_bytes())
+}
+
+/// Запустить команду и дождаться её с пределом времени.
+///
+/// `Command::output()` ждёт завершения бесконечно. `powershell.exe` —
+/// тяжёлый процесс (старт .NET, загрузка модулей), и на загруженной машине
+/// он может не ответить никогда. Если такой вызов идёт с потока интерфейса,
+/// окно перестаёт отвечать: именно так значок в трее оставался мёртвым —
+/// процесс жив, CPU ноль, меню не открывается.
+///
+/// По истечении срока процесс завершается принудительно и возвращается
+/// `None`: вызывающий код считает работу невыполненной, но не висит.
+pub fn run_with_timeout(
+    program: impl AsRef<std::ffi::OsStr>,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    let mut child = hidden_command(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .ok()?;
+
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                return None;
+            }
+        }
+    }
+    child.wait_with_output().ok()
+}
+
 /// Высота рабочей области основного монитора (без панели задач).
 pub fn work_area_height() -> Option<i32> {
     use windows::Win32::Foundation::RECT;
