@@ -575,6 +575,79 @@ pub fn processes_named(name: &str) -> Vec<u32> {
     found
 }
 
+/// Запущенная программа: имя файла и полный путь, без PID.
+///
+/// PID наружу не отдаётся: он меняется при каждом запуске и непригоден как
+/// идентификатор для исключения. Имя и путь переживают перезапуск.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningProgram {
+    pub name: String,
+    pub path: String,
+}
+
+/// Список запущенных программ для выбора в исключения.
+///
+/// Уникальные по паре (имя, путь), отсортированные по имени. Читается
+/// Toolhelp-снимком с последующим `QueryFullProcessImageNameW` на каждый
+/// процесс — без PowerShell: список нужен по нажатию кнопки, а запуск
+/// `powershell.exe` занял бы до секунды и подвесил бы интерфейс.
+///
+/// Процессы, путь которых прочитать нельзя (системные, чужие с ограниченным
+/// доступом), пропускаются: без пути исключение по имени небезопасно —
+/// под него попали бы все процессы с таким же именем.
+pub fn running_programs() -> Vec<RunningProgram> {
+    let mut seen = std::collections::HashSet::new();
+    let mut programs = Vec::new();
+
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return programs;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                let pid = entry.th32ProcessID;
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                // PID 0 и 4 — системные псевдопроцессы, пути у них нет.
+                if pid > 4 && name.to_lowercase().ends_with(".exe") {
+                    if let Some(path) = process_path(pid) {
+                        let text = path.to_string_lossy().to_string();
+                        if !text.is_empty() {
+                            let key = (name.to_lowercase(), text.to_lowercase());
+                            if seen.insert(key) {
+                                programs.push(RunningProgram {
+                                    name,
+                                    path: text.replace('\\', "/"),
+                                });
+                            }
+                        }
+                    }
+                }
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+    }
+
+    programs.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.path.to_lowercase().cmp(&b.path.to_lowercase()))
+    });
+    programs
+}
+
 /// PID процесса, слушающего `127.0.0.1:port`, без запуска `netstat`.
 ///
 /// Раньше владелец порта определялся разбором вывода `netstat -ano`: это
@@ -705,8 +778,12 @@ pub fn run_with_timeout(
     child.wait_with_output().ok()
 }
 
-/// Высота рабочей области основного монитора (без панели задач).
-pub fn work_area_height() -> Option<i32> {
+/// Рабочая область основного монитора (без панели задач) в ФИЗИЧЕСКИХ пикселях.
+///
+/// Возвращаются физические пиксели, а не логические пункты: `SPI_GETWORKAREA`
+/// работает в физических координатах. Переводить в логические нужно на месте
+/// использования — egui ждёт логические.
+fn work_area() -> Option<(i32, i32, i32, i32)> {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::{
         SystemParametersInfoW, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
@@ -722,13 +799,69 @@ pub fn work_area_height() -> Option<i32> {
         if ok.is_err() {
             return None;
         }
-        let height = rect.bottom - rect.top;
-        if height > 0 {
-            Some(height)
-        } else {
-            None
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            return None;
         }
+        Some((rect.left, rect.top, rect.right, rect.bottom))
     }
+}
+
+/// Масштаб интерфейса: физические пиксели на логический пункт.
+///
+/// egui оперирует логическими пунктами, а `SPI_GETWORKAREA` и `GetWindowRect`
+/// — физическими. На 150% (DPI 144) это 1.5. Без пересчёта окно, заданное по
+/// физической высоте, выходит на треть выше экрана и уезжает низом за край:
+/// 1528 физических пикселей умножались на 0.75 как логические и давали
+/// 1146 лог. пт = 1719 физ. px при доступных 1528.
+pub fn display_scale() -> f32 {
+    use windows::Win32::UI::HiDpi::GetDpiForSystem;
+    // 96 — базовый DPI Windows (100%). Константы DEFAULT_DPI в этом крейте
+    // нет, поэтому значение задано явно.
+    const BASE_DPI: u32 = 96;
+    // Процесс объявлен DPI-aware (иначе Windows растягивала бы окно и метрики
+    // расходились ещё сильнее), поэтому DPI спрашиваем у системы.
+    let dpi = unsafe { GetDpiForSystem() };
+    if dpi == 0 {
+        1.0
+    } else {
+        dpi as f32 / BASE_DPI as f32
+    }
+}
+
+/// Прямоугольник окна по центру рабочей области, в логических пунктах.
+///
+/// `(ширина, высота, x, y)`. Высота — `height_ratio` от рабочей области:
+/// во всю высоту окно упиралось в панель задач и перекрывало экран целиком.
+pub fn centered_window_rect(width: f32, height_ratio: f32) -> (f32, f32, f32, f32) {
+    let scale = display_scale();
+    let scale = if scale <= 0.0 { 1.0 } else { scale };
+    // Запасной вариант, если API не ответил: типичное окно 900x570.
+    let Some((left, top, right, bottom)) = work_area() else {
+        return (900.0, 570.0, 0.0, 0.0);
+    };
+
+    // Физические пиксели → логические пункты, и только потом арифметика.
+    let work_w = (right - left) as f32 / scale;
+    let work_h = (bottom - top) as f32 / scale;
+
+    let mut width = width;
+    let mut height = (work_h * height_ratio).round();
+
+    // Не больше рабочей области: на маленьких экранах 900 пунктов могли бы
+    // не влезть по ширине.
+    let max_w = (work_w - 40.0).max(320.0);
+    if width > max_w {
+        width = max_w;
+    }
+    let max_h = (work_h - 40.0).max(320.0);
+    if height > max_h {
+        height = max_h;
+    }
+
+    // Отступ сверху: окно по центру, но не выше рабочей области.
+    let x = (left as f32 / scale) + ((work_w - width) / 2.0).max(0.0);
+    let y = (top as f32 / scale) + ((work_h - height) / 2.0).max(0.0);
+    (width, height, x, y)
 }
 
 fn wide_to_string(ptr: windows::core::PWSTR) -> String {
@@ -857,5 +990,62 @@ mod tests {
     fn dead_pid_is_not_alive() {
         // 0xFFFFFFF0 заведомо не существует.
         assert!(!process_alive(0xFFFF_FFF0));
+    }
+
+    /// Список программ для исключений: живой снимок этой машины.
+    ///
+    /// Проверяется то, на что опирается интерфейс: собственный процесс в
+    /// списке есть, пути абсолютные, дубликатов нет, сортировка по имени.
+    /// Если список опустеет или в нём появятся относительные пути, исключение
+    /// по программе молча не сработает — поэтому проверка живая, а не на
+    /// выдуманных данных.
+    #[test]
+    fn running_programs_are_unique_and_absolute() {
+        let programs = running_programs();
+        assert!(!programs.is_empty(), "список запущенных программ пуст");
+
+        let own = std::env::current_exe()
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        assert!(
+            programs.iter().any(|p| p.path.eq_ignore_ascii_case(&own)),
+            "собственный процесс не попал в список программ"
+        );
+
+        // Без пути исключение по имени задело бы чужие процессы.
+        for program in &programs {
+            assert!(!program.path.is_empty(), "пустой путь у {}", program.name);
+            assert!(
+                program.path.contains(":/"),
+                "путь не абсолютный: {}",
+                program.path
+            );
+            assert!(
+                program
+                    .name
+                    .eq_ignore_ascii_case(program.path.rsplit('/').next().unwrap_or_default()),
+                "имя {} не совпадает с концом пути {}",
+                program.name,
+                program.path
+            );
+        }
+
+        // Уникальность по паре (имя, путь): дубликаты в списке выглядели бы
+        // как несколько одинаковых кнопок.
+        let mut keys: Vec<(String, String)> = programs
+            .iter()
+            .map(|p| (p.name.to_lowercase(), p.path.to_lowercase()))
+            .collect();
+        let before = keys.len();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(before, keys.len(), "в списке есть дубликаты");
+
+        // Сортировка по имени: список читают глазами, порядок должен быть.
+        let names: Vec<String> = programs.iter().map(|p| p.name.to_lowercase()).collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted, "список не отсортирован по имени");
     }
 }

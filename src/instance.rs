@@ -49,8 +49,18 @@ impl Drop for InstanceGuard {
 }
 
 /// Проверить, можно ли запускаться, и при отказе разбудить первый экземпляр.
+///
+/// `SINGLEVPN_INSTANCE_SUFFIX` добавляет суффикс к имени мьютекса. Это нужно
+/// только для проверки сборки на изолированном профиле: без суффикса тестовый
+/// экземпляр честно упирается в мьютекс рабочего клиента и не стартует.
+/// В обычной работе переменная не задана, имя остаётся боевым.
 pub fn acquire() -> Guard {
-    acquire_named(MUTEX_NAME)
+    let suffix = std::env::var("SINGLEVPN_INSTANCE_SUFFIX").unwrap_or_default();
+    if suffix.trim().is_empty() {
+        acquire_named(MUTEX_NAME)
+    } else {
+        acquire_named(&format!("{MUTEX_NAME}-{}", suffix.trim()))
+    }
 }
 
 /// Проверка на произвольном имени: нужно тесту, чтобы не спорить с живым

@@ -138,6 +138,16 @@ struct ClientApp {
     new_exception_value: String,
     /// Ошибка добавления исключения.
     exception_error: Option<String>,
+    /// Список запущенных программ для выбора исключения.
+    /// `None` — список ещё не читали.
+    running_programs: Option<Vec<sysinfo::RunningProgram>>,
+    /// Фоновая загрузка списка программ: читать процессы в кадре нельзя,
+    /// это на десятки миллисекунд на каждый кадр.
+    programs_loading: Option<std::sync::mpsc::Receiver<Vec<sysinfo::RunningProgram>>>,
+    /// Фильтр по имени программы в списке выбора.
+    program_filter: String,
+    /// Список программ развёрнут кнопкой «Выбрать программу».
+    programs_open: bool,
     /// Отложенное подключение: ждём настройки, чтобы проверить TUN.
     pending_connect: Option<(usize, servers::RawServer, String)>,
     /// Фоновая загрузка настроек.
@@ -229,6 +239,10 @@ impl ClientApp {
             new_exception_kind: 0,
             new_exception_value: String::new(),
             exception_error: None,
+            running_programs: None,
+            programs_loading: None,
+            program_filter: String::new(),
+            programs_open: false,
             pending_connect: None,
             settings_loading: None,
             settings_cache: None,
@@ -1515,7 +1529,12 @@ impl ClientApp {
             ("process", "программа"),
             ("ip", "адрес"),
         ];
-        ui.horizontal(|ui| {
+        // Перенос строки вместо жёсткого резерва: раньше под кнопки
+        // вычиталось 210 пт, а «Выбрать программу» + «Добавить» на масштабе
+        // 150% занимают больше — кнопка «Добавить» уезжала за край окна.
+        // Здесь ширина поля считается от реального места, а кнопки при
+        // нехватке переносятся на следующую строку, а не обрезаются.
+        ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("exc_kind")
                 .selected_text(KINDS[self.new_exception_kind].1)
                 .width(120.0)
@@ -1524,6 +1543,18 @@ impl ClientApp {
                         ui.selectable_value(&mut self.new_exception_kind, i, *label);
                     }
                 });
+            // Поле берёт остаток строки за вычетом комбобокса и двух кнопок.
+            // Ширины кнопок измеряются по фактическому тексту и шрифту, а не
+            // оцениваются числом: на масштабе 150% шрифт крупнее, и прежний
+            // резерв в 210 пт не вмещал «Выбрать программу» + «Добавить» —
+            // вторая кнопка уезжала за правый край окна.
+            let kind_w = 120.0;
+            let spacing = ui.spacing().item_spacing.x;
+            let buttons_w = button_text_width(ui, "Выбрать программу")
+                + spacing
+                + button_text_width(ui, "Добавить")
+                + spacing * 2.0;
+            let field_width = (ui.available_width() - kind_w - buttons_w).max(120.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.new_exception_value)
                     .hint_text(match KINDS[self.new_exception_kind].0 {
@@ -1531,8 +1562,24 @@ impl ClientApp {
                         "process" => r"C:\Path\program.exe",
                         _ => "1.2.3.4",
                     })
-                    .desired_width(ui.available_width() - 110.0),
+                    .desired_width(field_width),
             );
+            // Выбор из запущенных программ: путь вручную набирать неудобно и
+            // легко ошибиться. Как в веб-версии — кнопка, список, клик.
+            if ui.button("Выбрать программу").clicked() {
+                self.new_exception_kind = 1;
+                self.programs_open = !self.programs_open;
+                // Список читаем при открытии, а не в кадре: перечисление
+                // процессов на каждый кадр повесило бы интерфейс.
+                if self.programs_open && self.running_programs.is_none() {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(sysinfo::running_programs());
+                    });
+                    self.programs_loading = Some(rx);
+                }
+                ui.ctx().request_repaint();
+            }
             if ui.button("Добавить").clicked() && !self.new_exception_value.trim().is_empty()
             {
                 let kind = KINDS[self.new_exception_kind].0;
@@ -1549,6 +1596,84 @@ impl ClientApp {
                 ui.ctx().request_repaint();
             }
         });
+
+        // Результат фоновой загрузки списка программ.
+        if let Some(rx) = &self.programs_loading {
+            if let Ok(programs) = rx.try_recv() {
+                self.running_programs = Some(programs);
+                self.programs_loading = None;
+            } else {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(150));
+            }
+        }
+
+        // Панель выбора программы: фильтр и кликабельные имена.
+        if self.programs_open {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.program_filter)
+                        .hint_text("поиск программы")
+                        .desired_width(200.0),
+                );
+                if self.programs_loading.is_some() {
+                    ui.label(
+                        egui::RichText::new("читаю список процессов…")
+                            .small()
+                            .color(get_global_color("onSurfaceVariant")),
+                    );
+                } else if let Some(list) = &self.running_programs {
+                    // Фильтр по имени и пути: имя не всегда помнишь точно.
+                    let needle = self.program_filter.trim().to_lowercase();
+                    let matched = list
+                        .iter()
+                        .filter(|p| {
+                            needle.is_empty()
+                                || p.name.to_lowercase().contains(&needle)
+                                || p.path.to_lowercase().contains(&needle)
+                        })
+                        .count();
+                    ui.label(
+                        egui::RichText::new(format!("{matched} из {}", list.len()))
+                            .small()
+                            .color(get_global_color("onSurfaceVariant")),
+                    );
+                }
+            });
+
+            if let Some(list) = &self.running_programs {
+                let needle = self.program_filter.trim().to_lowercase();
+                let mut picked: Option<String> = None;
+                egui::ScrollArea::vertical()
+                    .max_height(180.0)
+                    .id_salt("programs_scroll")
+                    .show(ui, |ui| {
+                        for program in list.iter().filter(|p| {
+                            needle.is_empty()
+                                || p.name.to_lowercase().contains(&needle)
+                                || p.path.to_lowercase().contains(&needle)
+                        }) {
+                            // Имя — кнопка, полный путь — в подсказке: в
+                            // строку списка он не влезает.
+                            let response = ui
+                                .add(egui::Button::new(&program.name).small())
+                                .on_hover_text(&program.path);
+                            if response.clicked() {
+                                picked = Some(program.path.clone());
+                            }
+                        }
+                    });
+                if let Some(path) = picked {
+                    // Подставляем путь, а не имя: одинаковые имена у разных
+                    // программ дали бы исключение не той программы.
+                    self.new_exception_value = path;
+                    self.programs_open = false;
+                    self.program_filter.clear();
+                }
+            }
+        }
+
         if let Some(err) = &self.exception_error {
             ui.label(
                 egui::RichText::new(err)
@@ -1757,6 +1882,23 @@ pub fn asset(name: &str) -> std::path::PathBuf {
     std::path::PathBuf::from("assets").join(name)
 }
 
+/// Ширина кнопки с таким текстом, в логических пунктах.
+///
+/// Нужна, чтобы резервировать место под кнопки по фактическому шрифту, а не
+/// числом. На масштабе 150% тот же текст шире, и жёсткий резерв в 210 пт уже
+/// не вмещал «Выбрать программу» + «Добавить»: вторая кнопка уходила за край.
+/// К ширине текста добавляются внутренние отступы кнопки egui по обе стороны.
+fn button_text_width(ui: &egui::Ui, text: &str) -> f32 {
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        egui::FontId::proportional(14.0),
+        egui::Color32::WHITE,
+    );
+    // 16 пт — типичный горизонтальный padding кнопки (по 8 с каждой стороны);
+    // берём с запасом, чтобы кнопка не обрезала текст.
+    galley.size().x + 20.0
+}
+
 /// Иконка окна и панели задач. Берём тот же файл, что у трея.
 fn window_icon() -> egui::IconData {
     if let Ok(image) = image::open(asset("app.png")) {
@@ -1856,16 +1998,17 @@ fn main() -> eframe::Result<()> {
         instance::Guard::AlreadyRunning => return Ok(()),
     };
 
+    // Размер и позиция считаются вместе и в ЛОГИЧЕСКИХ пунктах: egui ждёт
+    // их, а рабочая область приходит в физических пикселях. Раньше физическая
+    // высота умножалось на 0.75 как логическая — при масштабе 150% окно
+    // выходило на 191 px выше экрана и низ уезжал за край.
+    // Высота — три четверти рабочей области: во всю высоту окно упиралось
+    // в панель задач и перекрывало экран целиком.
+    let (w, h, x, y) = crate::sysinfo::centered_window_rect(900.0, 0.75);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            // Окно на всю высоту рабочего стола: список серверов длинный,
-            // и в половине экрана он требует постоянной прокрутки.
-            .with_inner_size([
-                900.0,
-                crate::sysinfo::work_area_height()
-                    .map(|h| h as f32)
-                    .unwrap_or(760.0),
-            ])
+            .with_inner_size([w, h])
+            .with_position([x, y])
             .with_min_inner_size([640.0, 480.0])
             .with_title("singleVPN")
             .with_icon(window_icon()),
